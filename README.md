@@ -47,7 +47,7 @@ pip install -r requirements.txt
 ### 2) Run the latest pipeline
 
 ```bash
-python mugil_v21.py
+python mugil_v21.1.py
 ```
 
 ### 3) Open your outputs
@@ -60,16 +60,18 @@ forecasts_v21_YYYY-MM-DD/
 
 You’ll find PNG maps, a regional scenario markdown report, and a run manifest JSON.
 
-## The latest: v21.0 highlights
+## The latest: v21.1 highlights
 
-`mugil_v21.py` is the current surgical reliability update on top of v20:
+`mugil_v21.1.py` is the current quota-safe update on top of v21.0:
 
-- **Isolated v21 outputs/cache/manifests** — v20 artifacts aren’t overwritten.
+- **Quota-safe fetch** — full member arrays are limited to rain, Tmax and GEFS gusts, cutting a fresh run from ~6,900 to ~4,450 weighted calls and ending the GEFS hourly starvation.
+- **GEFS fetched early** — the historically fragile model is no longer last in line.
+- **Header-aware pacing** — Open-Meteo `X-RateLimit` headers are honoured, and transient POST 5xx errors are retried.
+- **WeatherNext 3** — added as a mean-only Open-Meteo model; it contributes to consensus but never to member-based probabilities.
+- **Optional WeatherNext 2** — fetched last and no longer required, so a Google sunset does not degrade the run.
 - **Honest probabilities** — models without real member arrays are excluded from exceedance probabilities; no fabricated pseudo-members.
-- **Cleaner GRIB handling** — cfgrib datasets are explicitly closed after use.
-- **More readable anchor plumes** — independent y-axes per anchor location.
-- **Run manifest** — machine-readable JSON with model coverage, warnings, cache status, and artifacts.
-- **Small cleanup** — stale labels removed and minor import hygiene.
+- **Isolated v21 outputs/cache/manifests** — v20 artifacts aren’t overwritten.
+- **Run manifest** — machine-readable JSON with model coverage, provider source, warnings, cache status, and artifacts.
 
 ## How it works (the friendly version)
 
@@ -96,7 +98,7 @@ If you move it to another region, update the locations, bounds, and topographic 
 
 | File | What it is |
 |---|---|
-| `mugil_v21.py` | Latest pipeline (recommended) |
+| `mugil_v21.1.py` | Latest pipeline (recommended; renamed from `mugil_v21.py`) |
 | `mugil_v20.py` | Native multi-model ensemble v20 pipeline |
 | `mugil_v19.6.py` ... `mugil_v19.3.py` | Earlier versions kept for history/reference |
 | `mugil_sst_maps.py` | IOD/Pacific SST diagnostic map helper |
