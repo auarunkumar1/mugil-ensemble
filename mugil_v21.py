@@ -1,7 +1,33 @@
-# MUGIL Ensemble Weather Forecasting Pipeline — v21.0
+# MUGIL Ensemble Weather Forecasting Pipeline — v21.1
 # ========================================================
 # Generates interpolated meteorological maps for South India from
 # native Open-Meteo ensemble members + ECMWF Open Data.
+#
+# v21.1 Upgrades — Quota-Safe Fetch & WeatherNext 3:
+#   1. GEFS QUOTA FIX: Open-Meteo charges ensemble calls as
+#      locations × variables × members / 10. v21.0 spent ~6,900 weighted calls
+#      on a fresh run, over the free tier's 5,000/hour, so the last model
+#      (GEFS) was always starved. v21.1 fetches full members only for the two
+#      headline probability variables (rain, Tmax) plus GEFS gusts, cutting a
+#      fresh run to ~4,450 calls, and fetches GEFS early as insurance.
+#   2. WEATHERNEXT 3: Open-Meteo now exposes WeatherNext 3 through the
+#      Ensemble Mean API only (mean + percentiles, no individual members).
+#      v21.1 adds google_weathernext3_ensemble_mean as a mean-only model for
+#      the consensus blend, while WeatherNext 2 remains the Google member
+#      model for exceedance probabilities (no fabricated members).
+#   3. HEADER-AWARE PACING: X-RateLimit-Remaining/Reset are now honoured, so
+#      the run waits for the server's minutely bucket instead of tripping
+#      429s and retrying blindly.
+#   4. CACHE KEY: schema bumped to 21.1 because the model set changed.
+#   5. SUNSET-PROOFING: Google retired GraphCast without notice, so WeatherNext 2
+#      is now an OPTIONAL bonus member source, fetched last. Its disappearance
+#      is a warning, not a degraded run: the pipeline keeps working on
+#      IFS/AIFS/ICON/GEFS members + WeatherNext 3 means and still writes a
+#      complete cache.
+#   6. PROVIDER POLICY: WeatherNext 2 and 3 are consumed through Open-Meteo only.
+#      Direct Google WN3 (GCS Zarr / BigQuery / Earth Engine) is deliberately
+#      not wired in until access is opened up. No Google Cloud dependency is
+#      imported or required; switching providers later is a single config change.
 #
 # v21.0 Upgrades — Surgical Reliability & Product Fixes:
 #   1. IDENTITY/NAMESPACE: v21 outputs/cache/manifests are isolated
@@ -178,14 +204,17 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s",
                     handlers=[logging.StreamHandler()])
 log = logging.getLogger(__name__)
 
-# Equal weight per MODEL (1/K), independent of each model's member count.
-# Model keys are canonical Open-Meteo ensemble identifiers (verified 2026-11).
+# Equal weight per MODEL, independent of each model's member count.
+# Model keys are canonical Open-Meteo identifiers (verified 2026-12).
+# WeatherNext 3 is mean-only on Open-Meteo, so it carries half of Google's
+# weight; WeatherNext 2 remains the Google member model at the other half.
 MODEL_WEIGHTS = {
-    "ecmwf_ifs025_ensemble":           0.20,
-    "ecmwf_aifs025_ensemble":          0.20,
-    "google_weathernext2_ensemble":    0.20,
-    "dwd_icon_seamless_eps":           0.20,
-    "ncep_gefs_seamless":              0.20,
+    "ecmwf_ifs025_ensemble":             0.20,
+    "ecmwf_aifs025_ensemble":            0.20,
+    "google_weathernext2_ensemble":      0.10,
+    "google_weathernext3_ensemble_mean": 0.10,
+    "dwd_icon_seamless_eps":             0.20,
+    "ncep_gefs_seamless":                0.20,
 }
 
 VAR_WEIGHTS = {
@@ -209,18 +238,52 @@ OUT_DIR = f"forecasts_v21_{RUN_DATE_STR}"
 CACHE_FILE = f"api_cache_v21_{RUN_DATE_STR}.json"
 STAGING_CACHE_FILE = f"api_cache_v21_staging_{RUN_DATE_STR}.json"
 RUN_MANIFEST_FILE = f"run_manifest_v21_{RUN_DATE_STR}.json"
-CACHE_SCHEMA_VERSION = "21.0"
+CACHE_SCHEMA_VERSION = "21.1"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 # Day 0 is a partial local day. Keep it for continuity but label it in the report.
 forecast_days = [datetime.now() + timedelta(days=d) for d in range(0, 8)]
 
 ENSEMBLE_MODELS = {
-    "ecmwf_ifs025_ensemble":        "ECMWF IFS ENS",
-    "ecmwf_aifs025_ensemble":       "ECMWF AIFS ENS",
-    "google_weathernext2_ensemble": "WeatherNext 2",
-    "dwd_icon_seamless_eps":        "ICON EPS",
-    "ncep_gefs_seamless":           "GEFS",
+    "ecmwf_ifs025_ensemble":             "ECMWF IFS ENS",
+    "ecmwf_aifs025_ensemble":            "ECMWF AIFS ENS",
+    "google_weathernext2_ensemble":      "WeatherNext 2",
+    "google_weathernext3_ensemble_mean": "WeatherNext 3",
+    "dwd_icon_seamless_eps":             "ICON EPS",
+    "ncep_gefs_seamless":                "GEFS",
+}
+# WeatherNext 3 has no individual members on Open-Meteo (mean + percentiles
+# only), so it contributes to the daily consensus but never to member-based
+# exceedance probabilities.
+MEAN_ONLY_MODELS = {"google_weathernext3_ensemble_mean"}
+# Provider policy: keep both WeatherNext models on Open-Meteo for now. Direct
+# Google WN3 (GCS Zarr / BigQuery / Earth Engine) is not enabled; when a
+# provider opens up, only the fetch adapter and this switch need to change.
+WN3_SOURCE = "open-meteo"      # "open-meteo" | "google-gcs" (future)
+WN2_SOURCE = "open-meteo"      # "open-meteo" | "google-gcs" (future)
+# Google has silently retired models before (GraphCast -> WeatherNext 2). WN2
+# is therefore a BONUS member source, not a required one: if Open-Meteo drops
+# it, the pipeline continues on IFS/AIFS/ICON/GEFS + WN3 and still caches a
+# complete run. Optional models are fetched LAST so they are the first to be
+# sacrificed if the hourly quota is tight.
+OPTIONAL_MODELS = {"google_weathernext2_ensemble"}
+# Fetch order: required models first (GEFS early, it is the historically fragile
+# one), optional WeatherNext 2 last.
+FETCH_ORDER = (
+    "google_weathernext3_ensemble_mean",
+    "ncep_gefs_seamless",
+    "dwd_icon_seamless_eps",
+    "ecmwf_aifs025_ensemble",
+    "ecmwf_ifs025_ensemble",
+    "google_weathernext2_ensemble",
+)
+# Expected member counts, used only to estimate the next call's quota cost.
+MEMBER_GUESS = {
+    "ecmwf_ifs025_ensemble":         51,
+    "ecmwf_aifs025_ensemble":        51,
+    "google_weathernext2_ensemble":  64,
+    "dwd_icon_seamless_eps":         40,
+    "ncep_gefs_seamless":            31,
 }
 # Rewritten at runtime from what was actually blended (see set_model_label).
 MODEL_LABEL_STR = " · ".join(ENSEMBLE_MODELS.values())
@@ -240,41 +303,58 @@ DAILY_VARS = [
 ]
 
 # ── Quota-aware two-tier fetch ───────────────────────────────────────────────
-# Full member arrays are expensive: Open-Meteo counts each variable × member.
-# We therefore fetch members only for variables that need a distribution, and
-# take the remaining daily means from the cheap Ensemble Mean API.
-CORE_MEMBER_VARS = (
-    "precipitation_sum", "temperature_2m_max", "temperature_2m_min",
-    "windgusts_10m_max",
-)
+# Open-Meteo charges ensemble member calls as:
+#     locations × variables × members / 10
+# A fresh v21.0 run (4 member variables × 5 models) cost ~6,900 weighted calls,
+# well over the free tier's 5,000/hour. That is the real reason GEFS, always
+# fetched last, was consistently dropped. v21.1 fetches full members only for
+# the two headline probability variables (rain, Tmax) plus GEFS gusts, cutting
+# a fresh run to ~4,450 calls. Everything else comes from the flat-rate
+# Ensemble Mean API (charged per location × model × variable / 10).
+CORE_MEMBER_VARS = ("precipitation_sum", "temperature_2m_max")
+# Members are stored only for variables that actually drive a probability map.
+FULL_MEMBER_VARS = CORE_MEMBER_VARS + ("windgusts_10m_max",)
 DETAIL_VARS = tuple(v for v in DAILY_VARS if v not in CORE_MEMBER_VARS)
 
 MODEL_ENSEMBLE_VARS = {
-    "ecmwf_ifs025_ensemble":        list(CORE_MEMBER_VARS),
-    "ecmwf_aifs025_ensemble":       [v for v in CORE_MEMBER_VARS if v != "windgusts_10m_max"],
-    "google_weathernext2_ensemble": ["precipitation_sum", "temperature_2m_max", "temperature_2m_min"],
-    "dwd_icon_seamless_eps":        [v for v in CORE_MEMBER_VARS if v != "windgusts_10m_max"],
-    "ncep_gefs_seamless":           list(CORE_MEMBER_VARS),
+    "ecmwf_ifs025_ensemble":             list(CORE_MEMBER_VARS),
+    "ecmwf_aifs025_ensemble":            list(CORE_MEMBER_VARS),
+    "google_weathernext2_ensemble":      list(CORE_MEMBER_VARS),
+    "dwd_icon_seamless_eps":             list(CORE_MEMBER_VARS),
+    # GEFS is the only model whose gust members we can afford within the hourly
+    # budget; this keeps the gust-probability product real (not fabricated).
+    "ncep_gefs_seamless":                list(CORE_MEMBER_VARS) + ["windgusts_10m_max"],
+    "google_weathernext3_ensemble_mean": [],   # mean-only: no member arrays
 }
 
 # Daily means for non-distribution variables (no member multiplier).
 ENSEMBLE_MEAN_MODELS = {
-    "ecmwf_ifs025_ensemble":        "ecmwf_ifs025_ensemble_mean",
-    "ecmwf_aifs025_ensemble":       "ecmwf_aifs025_ensemble_mean",
-    "google_weathernext2_ensemble": "google_weathernext2_ensemble_mean",
-    "dwd_icon_seamless_eps":        "dwd_icon_eps_ensemble_mean_seamless",
-    "ncep_gefs_seamless":           "ncep_gefs_ensemble_mean_seamless",
+    "ecmwf_ifs025_ensemble":             "ecmwf_ifs025_ensemble_mean",
+    "ecmwf_aifs025_ensemble":            "ecmwf_aifs025_ensemble_mean",
+    "google_weathernext2_ensemble":      "google_weathernext2_ensemble_mean",
+    "google_weathernext3_ensemble_mean": "google_weathernext3_ensemble_mean",
+    "dwd_icon_seamless_eps":             "dwd_icon_eps_ensemble_mean_seamless",
+    "ncep_gefs_seamless":                "ncep_gefs_ensemble_mean_seamless",
 }
+# Detail lists are per-model because upstream models do not expose the same
+# variables (e.g. AIFS/ICON/WN2 have no gust or CAPE).
+_DETAIL_NO_GUST = [v for v in DETAIL_VARS if v != "windgusts_10m_max"]
+_DETAIL_NO_CAPE_GUST = [v for v in DETAIL_VARS
+                        if v not in ("cape_mean", "windgusts_10m_max")]
+# WeatherNext 3 is mean-only, so it needs every daily variable it supports.
+_ALL_NO_CAPE_GUST = [v for v in DAILY_VARS
+                     if v not in ("cape_mean", "windgusts_10m_max")]
+
 MODEL_DETAIL_VARS = {
-    "ecmwf_ifs025_ensemble":        list(DETAIL_VARS),
-    "ecmwf_aifs025_ensemble":       [v for v in DETAIL_VARS if v != "cape_mean"],
-    "google_weathernext2_ensemble": ["windspeed_10m_max", "winddirection_10m_dominant"],
-    "dwd_icon_seamless_eps":        [v for v in DETAIL_VARS if v != "cape_mean"],
-    "ncep_gefs_seamless":           list(DETAIL_VARS),
+    "ecmwf_ifs025_ensemble":             list(DETAIL_VARS),
+    "ecmwf_aifs025_ensemble":            _DETAIL_NO_CAPE_GUST,
+    "google_weathernext2_ensemble":      ["temperature_2m_min", "windspeed_10m_max",
+                                          "winddirection_10m_dominant"],
+    "google_weathernext3_ensemble_mean": _ALL_NO_CAPE_GUST,
+    "dwd_icon_seamless_eps":             _DETAIL_NO_CAPE_GUST,
+    "ncep_gefs_seamless":                _DETAIL_NO_GUST,
 }
 
-# Full member arrays are cached only where they drive a product.
-FULL_MEMBER_VARS = CORE_MEMBER_VARS
 # Rain probability thresholds (mm/day) used by the new probability maps.
 PRECIP_PROB_THRESHOLDS_MM = (1.0, 5.0, 10.0, 35.0, 100.0)
 PRECIP_PROB_THRESHOLD_MM = 1.0          # legacy column kept for compatibility
@@ -283,8 +363,10 @@ GUST_PROB_THRESHOLD_KMH = 60.0
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
-# v20: every model comes from the ensemble endpoint.
-ENSEMBLE_ONLY_MODELS = set(ENSEMBLE_MODELS)
+# Every model comes from the ensemble API. Mean-only models (WeatherNext 3) are
+# not required to return members; optional member models (WeatherNext 2) are
+# allowed to disappear entirely without degrading the run.
+MEMBER_REQUIRED_MODELS = set(ENSEMBLE_MODELS) - MEAN_ONLY_MODELS - OPTIONAL_MODELS
 
 # Cheap hourly wind still comes from the deterministic endpoint, using legacy aliases.
 WIND_MODELS = ("ecmwf_ifs025_ensemble", "dwd_icon_seamless_eps", "ncep_gefs_seamless")
@@ -299,7 +381,7 @@ WIND_FORECAST_ALIAS = {
 _MEMBER_RE = re.compile(r"^(?P<var>.+?)_member(?P<idx>\d+)(?:_(?P<model>[a-z0-9_]+))?$")
 
 
-def set_model_label(models_used, member_counts, det_only=()):
+def set_model_label(models_used, member_counts, det_only=(), mean_only=()):
     """Reflect the models actually blended in this run, with real member counts."""
     global MODEL_LABEL_STR
     parts = []
@@ -307,14 +389,19 @@ def set_model_label(models_used, member_counts, det_only=()):
         if mk not in models_used:
             continue
         n = member_counts.get(mk, 0)
-        tag = f"{n} mem" if n and mk not in det_only else "det"
+        if mk in mean_only:
+            tag = "mean"
+        elif n and mk not in det_only:
+            tag = f"{n} mem"
+        else:
+            tag = "det"
         parts.append(f"{ENSEMBLE_MODELS[mk]} ({tag})")
     MODEL_LABEL_STR = " · ".join(parts) if parts else "no model data"
 
 # ── 2. HTTP SESSION ───────────────────────────────────────────────────────────
 def make_session():
     s = requests.Session()
-    s.headers.update({"User-Agent": "MUGIL-Ensemble-Pipeline/21.0 (research; non-commercial)"})
+    s.headers.update({"User-Agent": "MUGIL-Ensemble-Pipeline/21.1 (research; non-commercial)"})
     retry_codes = list((500, 502, 503, 504))   # 429 is handled explicitly (needs ~60 s waits)
     retry = Retry(total=3, backoff_factor=0.5, status_forcelist=retry_codes)
     s.mount("https://", HTTPAdapter(max_retries=retry))
@@ -419,48 +506,55 @@ def get_elevations(coords_list, batch_size=10):
     return result
 
 # ── 4. BATCHED FORECAST FETCHING & CACHING ────────────────────────────────────
-# Open-Meteo accepts many coordinate pairs per request. v20 uses 13 batched
-# calls (5 core-member + 5 detail-mean + 3 deterministic hourly wind) with a
-# 40 s gap. Only 3-4 variables are requested as full member arrays; the rest
-# come from the cheap Ensemble Mean API. This keeps a full run inside the free
-# hourly budget while still producing genuine member-based probabilities.
+# Open-Meteo accepts many coordinate pairs per request. v21.1 uses one batched
+# member call per model, one cheap mean call per model, and ONE combined hourly
+# wind call. Costs follow the server's own X-RateLimit headers, so the run waits
+# for the minutely bucket instead of guessing with fixed sleeps.
 
 _LAST_CALL = [0.0]
-_CALL_TIMESTAMPS = []
+_RATE = {"remaining": None, "reset": None, "limit": None}
 
 
-def _pace(min_gap=40.0, weight=79):
-    """Conservative fair-use pacing.
+def _note_rate_headers(r):
+    """Remember the server's minutely bucket so the next call can wait for it."""
+    try:
+        if r.headers.get("X-RateLimit-Remaining") is not None:
+            _RATE["remaining"] = float(r.headers["X-RateLimit-Remaining"])
+        if r.headers.get("X-RateLimit-Reset") is not None:
+            _RATE["reset"] = float(r.headers["X-RateLimit-Reset"])
+        if r.headers.get("X-RateLimit-Limit") is not None:
+            _RATE["limit"] = float(r.headers["X-RateLimit-Limit"])
+    except (TypeError, ValueError):
+        pass
 
-    v20 uses a 40 s gap (≈9 min for the 13 HTTP calls in a full run) so the
-    weighted ensemble payload stays well inside Open-Meteo's free 600/min and
-    5,000/hour budgets. The rolling local budget is intentionally 300, half the
-    published minutely limit.
-    """
-    global _LAST_CALL, _CALL_TIMESTAMPS
+
+def _wait_for_minutely(est_cost, label=""):
+    """Sleep until the minutely bucket resets when the next call will not fit."""
+    rem, reset = _RATE["remaining"], _RATE["reset"]
+    if rem is None or reset is None:
+        return
+    now = time.time()
+    if now < reset and rem < max(float(est_cost), 0.0):
+        wait = max(1.0, reset - now + 1.0)
+        log.info(f"    ⏳ {label or 'quota'}: minutely bucket spent "
+                 f"(remaining {rem:.1f}, next ~{est_cost:.1f}); waiting {wait:.0f}s")
+        time.sleep(wait)
+
+
+def _pace(min_gap=8.0):
+    """Light inter-call gap; the server bucket is honoured in _wait_for_minutely."""
     now = time.time()
     gap = now - _LAST_CALL[0]
     if gap < min_gap:
         time.sleep(min_gap - gap)
-        
-    now = time.time()
-    _CALL_TIMESTAMPS = [t for t in _CALL_TIMESTAMPS if now - t[0] < 60.0]
-    rolling_weight = sum(w for _, w in _CALL_TIMESTAMPS)
-    if rolling_weight + weight > 300:
-        sleep_needed = 60.0 - (now - _CALL_TIMESTAMPS[0][0]) + 2.0
-        log.info(f"    ⏳ Rate guard: sleeping {sleep_needed:.1f}s to respect Open-Meteo minutely limit...")
-        time.sleep(max(2.0, sleep_needed))
-        now = time.time()
-        _CALL_TIMESTAMPS = [t for t in _CALL_TIMESTAMPS if now - t[0] < 60.0]
-
-    _CALL_TIMESTAMPS.append((time.time(), weight))
     _LAST_CALL[0] = time.time()
 
 
-def _post_json(url, payload, label, tries=4, first_wait=30):
-    """POST with a 429-aware backoff distinguishing minutely vs hourly limits."""
+def _post_json(url, payload, label, tries=4, first_wait=30, est_cost=0.0):
+    """POST with header-aware pacing and a 429 backoff that knows the reason."""
     wait = first_wait
     for _attempt in range(tries):
+        _wait_for_minutely(est_cost, label)
         _pace()
         try:
             r = SESSION.post(url, data=payload, timeout=180)
@@ -469,6 +563,7 @@ def _post_json(url, payload, label, tries=4, first_wait=30):
             time.sleep(wait)
             wait = min(wait * 2, 240)
             continue
+        _note_rate_headers(r)
         if r.status_code == 429:
             reason = ""
             try:
@@ -476,11 +571,20 @@ def _post_json(url, payload, label, tries=4, first_wait=30):
             except Exception:
                 reason = r.text[:120]
             if "Hourly" in reason or "Daily" in reason:
-                log.error(f"    {label}: HTTP 429 ({reason}) — stopping retries until next hour")
+                log.error(f"    {label}: HTTP 429 ({reason}) — hourly quota exhausted; "
+                          f"rerun after the hour to resume from the staging cache")
+                note_once("hourly Open-Meteo quota exhausted — rerun after the hour "
+                          "(completed models are already in the staging cache)")
                 return None
             sleep_sec = 65 if "Minutely" in reason else wait
             log.warning(f"    {label}: HTTP 429 ({reason or 'rate limit'}); retrying in {sleep_sec}s")
             time.sleep(sleep_sec)
+            wait = min(wait * 2, 240)
+            continue
+        if r.status_code in (500, 502, 503, 504):
+            # urllib3 does not retry POST by default, so do it here explicitly.
+            log.warning(f"    {label}: HTTP {r.status_code} (transient); retrying in {wait}s")
+            time.sleep(wait)
             wait = min(wait * 2, 240)
             continue
         if r.status_code != 200:
@@ -541,11 +645,13 @@ def _stat_from_values(vals):
     }
 
 
-def _daily_stats(daily):
+def _daily_stats(daily, store_members=True):
     """{date: {var: stat}} from one location's daily block.
 
     v20 fix: the un-suffixed series is the CONTROL member, not the ensemble
     mean. It is now included as member 0 alongside member01..NN.
+    Mean-only responses (the Ensemble Mean API, WeatherNext 3) pass
+    store_members=False so a single mean can never masquerade as a member.
     """
     times = daily.get("time") or []
     member_keys = {}
@@ -585,7 +691,7 @@ def _daily_stats(daily):
             if stat is None:
                 # Variable entirely unavailable for this model/day.
                 continue
-            if var in FULL_MEMBER_VARS and vals:
+            if store_members and var in FULL_MEMBER_VARS and vals:
                 stat["members"] = [round(x, 2) for x in vals]
             row[var] = stat
         if row:
@@ -637,16 +743,17 @@ def _needs_supplement(bundle, cities, model_key):
 def fetch_all_models(locs, elevations=None):
     """Fetch every model once for the whole domain. Returns (data, meta).
 
-    v20 quota-aware fetch: full members only for CORE_MEMBER_VARS, daily means
-    for DETAIL_VARS from the Ensemble Mean API, and deterministic hourly wind
-    for three models. This avoids multiplying 10 variables by 50+ members.
+    v21.1 quota-safe fetch: full member arrays only for the two headline
+    probability variables (plus GEFS gusts), daily means for everything else,
+    and ONE combined hourly-wind call. The server's X-RateLimit headers are
+    honoured so the minutely bucket is never tripped blindly.
     """
     cities = list(locs)
     coords = list(locs.values())
     target_dates = [d.strftime("%Y-%m-%d") for d in forecast_days]
     bundle = {c: {} for c in cities}
     member_counts, det_only, wind_models = {}, set(), set()
-    hourly_ok = []
+    pending_wind = {}          # models that still need the combined wind call
 
     staging = {}
     if os.path.exists(STAGING_CACHE_FILE):
@@ -656,27 +763,87 @@ def fetch_all_models(locs, elevations=None):
         except Exception as e:
             log.debug(f"Staging cache unreadable: {e}")
 
-    for mk, name in ENSEMBLE_MODELS.items():
-        if mk in staging and staging[mk].get("member_count", 0) > 0:
-            s_data = staging[mk].get("data", {})
-            for c, days in s_data.items():
-                if c in bundle:
-                    for dt, m_entry in days.items():
-                        bundle[c].setdefault(dt, {})[mk] = m_entry
-            n_mem = staging[mk]["member_count"]
-            member_counts[mk] = n_mem
-            if staging[mk].get("wind"):
+    def stage_model(mk, n_mem, wind_ok, mean_only=False):
+        mk_bundle = {
+            c: {dt: bundle[c][dt][mk] for dt in bundle[c] if mk in bundle[c][dt]}
+            for c in cities
+        }
+        staging[mk] = {
+            "data": mk_bundle,
+            "member_count": n_mem,
+            "wind": bool(wind_ok),
+            "mean_only": bool(mean_only),
+        }
+        try:
+            with open(STAGING_CACHE_FILE, "w", encoding="utf-8") as sf:
+                json.dump(_json_safe(staging), sf)
+        except Exception as se:
+            log.debug(f"Failed writing staging cache: {se}")
+
+    def load_staged(mk, entry):
+        s_data = entry.get("data", {})
+        for c, days in s_data.items():
+            if c in bundle:
+                for dt, m_entry in days.items():
+                    bundle[c].setdefault(dt, {})[mk] = m_entry
+
+    for mk in FETCH_ORDER:
+        name = ENSEMBLE_MODELS[mk]
+        is_mean_only = mk in MEAN_ONLY_MODELS
+
+        # ── resume from today's staging cache ───────────────────────────────
+        st = staging.get(mk)
+        if st and st.get("data") and (is_mean_only or st.get("member_count", 0) > 0):
+            load_staged(mk, st)
+            member_counts[mk] = st.get("member_count", 0)
+            if is_mean_only:
+                log.info(f"  📦 {name}: loaded from today's staging cache (mean-only)")
+                continue
+            if st.get("wind"):
                 wind_models.add(mk)
-                hourly_ok.append(name)
-            log.info(f"  📦 {name}: loaded from today's staging cache ({n_mem} members)")
+            elif mk in WIND_MODELS:
+                pending_wind[mk] = True
+            log.info(f"  📦 {name}: loaded from today's staging cache "
+                     f"({member_counts[mk]} members)")
             continue
 
+        # ── mean-only models (WeatherNext 3) ─────────────────────────────────
+        if is_mean_only:
+            dvars = MODEL_DETAIL_VARS.get(mk, list(DAILY_VARS))
+            dlabel = f"{name} daily means"
+            log.info(f"  ◇ {name}: mean-only daily, {len(cities)} locations, 1 request")
+            dresp = _as_locations(
+                _post_json(ENSEMBLE_URL, _multi_payload(
+                    coords, days=len(target_dates), elevations=elevations,
+                    daily=",".join(dvars), models=ENSEMBLE_MEAN_MODELS[mk]), dlabel,
+                    est_cost=len(cities) * len(dvars) / 10.0),
+                len(cities), dlabel)
+            got = False
+            if dresp is not None:
+                for city, loc in zip(cities, dresp):
+                    if not isinstance(loc, dict) or "daily" not in loc:
+                        continue
+                    for dt, row in _daily_stats(loc["daily"], store_members=False).items():
+                        if dt in target_dates:
+                            bundle[city].setdefault(dt, {})[mk] = {"vars": row}
+                            got = True
+            member_counts[mk] = 0
+            if not got:
+                log.error(f"    ✘ {name}: no daily means returned — model dropped")
+                note_once(f"{name} (mean-only) unavailable")
+                continue
+            log.info(f"    ✓ {name}: daily means for {len(dvars)} variables (mean-only)")
+            stage_model(mk, 0, False, mean_only=True)
+            continue
+
+        # ── member call ──────────────────────────────────────────────────────
         log.info(f"  ◇ {name}: native ensemble daily, {len(cities)} locations, 1 request")
-        evars = MODEL_ENSEMBLE_VARS.get(mk, DAILY_VARS)
+        evars = MODEL_ENSEMBLE_VARS.get(mk, list(CORE_MEMBER_VARS))
+        est = len(cities) * len(evars) * MEMBER_GUESS.get(mk, 50) / 10.0
         resp = _as_locations(
             _post_json(ENSEMBLE_URL, _multi_payload(
                 coords, days=len(target_dates), elevations=elevations,
-                daily=",".join(evars), models=mk), f"{name} daily"),
+                daily=",".join(evars), models=mk), f"{name} daily", est_cost=est),
             len(cities), f"{name} daily")
 
         n_mem = 0
@@ -692,8 +859,12 @@ def fetch_all_models(locs, elevations=None):
         member_counts[mk] = n_mem
         if n_mem == 0:
             det_only.add(mk)
-            log.error(f"    ✘ {name}: no ensemble members returned — model dropped")
-            note_once(f"{name} dropped (no ensemble members)")
+            if mk in OPTIONAL_MODELS:
+                log.warning(f"    ⚠ {name}: no members returned — optional model skipped")
+                note_once(f"{name} unavailable (optional; continuing without it)")
+            else:
+                log.error(f"    ✘ {name}: no ensemble members returned — model dropped")
+                note_once(f"{name} dropped (no ensemble members)")
             continue
         log.info(f"    ✓ {name}: {n_mem} members (control + perturbed)")
 
@@ -707,83 +878,84 @@ def fetch_all_models(locs, elevations=None):
                 dresp = _as_locations(
                     _post_json(ENSEMBLE_URL, _multi_payload(
                         coords, days=len(target_dates), elevations=elevations,
-                        daily=",".join(dvars), models=dmean_model), dlabel),
+                        daily=",".join(dvars), models=dmean_model), dlabel,
+                        est_cost=len(cities) * len(dvars) / 10.0),
                     len(cities), dlabel)
-            if dresp is None:
+            alias = WIND_FORECAST_ALIAS.get(mk)
+            if dresp is None and alias:
                 # Deterministic fallback for detail diagnostics only.
                 dresp = _as_locations(
                     _post_json(FORECAST_URL, _multi_payload(
                         coords, days=len(target_dates), elevations=elevations,
-                        daily=",".join(dvars), models=WIND_FORECAST_ALIAS.get(mk, mk)),
-                        f"{dlabel} fallback"),
+                        daily=",".join(dvars), models=alias),
+                        f"{dlabel} fallback", est_cost=len(cities)),
                     len(cities), f"{dlabel} fallback")
             if dresp is not None:
                 for city, loc in zip(cities, dresp):
                     if not isinstance(loc, dict) or "daily" not in loc:
                         continue
-                    for dt, row in _daily_stats(loc["daily"]).items():
+                    for dt, row in _daily_stats(loc["daily"], store_members=False).items():
                         if dt not in target_dates:
                             continue
                         entry = bundle[city].setdefault(dt, {}).setdefault(mk, {"vars": {}})
-                        for var, st in row.items():
-                            entry["vars"].setdefault(var, st)   # core members win
+                        for var, st_row in row.items():
+                            entry["vars"].setdefault(var, st_row)   # core members win
                 log.info(f"    ✓ {name}: daily means for {len(dvars)} detail variables")
             else:
                 note_once(f"{name}: detail variables unavailable (products using them may be blank)")
 
-        # ── hourly wind → daily-mean vector (deterministic endpoint only) ────
-        if mk not in WIND_MODELS:
-            # Stage the daily ensemble data now; no wind call needed.
-            mk_bundle = {
-                c: {dt: bundle[c][dt][mk] for dt in bundle[c] if mk in bundle[c][dt]}
-                for c in cities
-            }
-            staging[mk] = {"data": mk_bundle, "member_count": n_mem, "wind": False}
-            try:
-                with open(STAGING_CACHE_FILE, "w", encoding="utf-8") as sf:
-                    json.dump(_json_safe(staging), sf)
-            except Exception as se:
-                log.debug(f"Failed writing staging cache: {se}")
-            continue
+        # ── wind is fetched once, for every pending model, after this loop ───
+        if mk in WIND_MODELS:
+            pending_wind[mk] = True
+        stage_model(mk, n_mem, False)
 
-        wlabel = f"{name} hourly wind"
-        wmodel = WIND_FORECAST_ALIAS.get(mk, mk)
+    # ── one combined hourly-wind call → daily-mean vectors ───────────────────
+    wind_jobs = [(mk, WIND_FORECAST_ALIAS[mk]) for mk in FETCH_ORDER
+                 if mk in pending_wind and mk in WIND_FORECAST_ALIAS]
+    if wind_jobs:
+        wlabel = "combined hourly wind"
         wresp = _as_locations(
             _post_json(FORECAST_URL, _multi_payload(
                 coords, days=len(target_dates), elevations=elevations,
-                hourly="wind_speed_10m,wind_direction_10m", models=wmodel), wlabel),
+                hourly="wind_speed_10m,wind_direction_10m",
+                models=",".join(alias for _, alias in wind_jobs)), wlabel,
+                est_cost=len(cities)),
             len(cities), wlabel)
-        got = False
+        got_by = {mk: False for mk, _ in wind_jobs}
         if wresp is not None:
             for city, loc in zip(cities, wresp):
-                if not isinstance(loc, dict) or "hourly" not in loc:
+                hourly = loc.get("hourly") if isinstance(loc, dict) else None
+                if not hourly:
                     continue
-                for dt, w in _hourly_daily_wind(loc["hourly"]).items():
-                    if dt not in target_dates:
-                        continue
-                    entry = bundle[city].setdefault(dt, {}).setdefault(mk, {"vars": {}})
-                    entry["wind"] = w
-                    got = True
-        if got:
-            wind_models.add(mk)
-            hourly_ok.append(name)
-        else:
-            log.warning(f"    ⚠ {name}: no hourly wind — excluded from the vector wind field")
-
-        mk_bundle = {
-            c: {dt: bundle[c][dt][mk] for dt in bundle[c] if mk in bundle[c][dt]}
-            for c in cities
-        }
-        staging[mk] = {
-            "data": mk_bundle,
-            "member_count": n_mem,
-            "wind": (mk in wind_models),
-        }
-        try:
-            with open(STAGING_CACHE_FILE, "w", encoding="utf-8") as sf:
-                json.dump(_json_safe(staging), sf)
-        except Exception as se:
-            log.debug(f"Failed writing staging cache: {se}")
+                for mk, alias in wind_jobs:
+                    sub = {"time": hourly.get("time") or []}
+                    for var in ("wind_speed_10m", "wind_direction_10m"):
+                        key = f"{var}_{alias}"
+                        if key in hourly:
+                            sub[var] = hourly[key]
+                        elif len(wind_jobs) == 1 and var in hourly:
+                            # Single-model responses use un-suffixed keys.
+                            sub[var] = hourly[var]
+                    for dt, w in _hourly_daily_wind(sub).items():
+                        if dt not in target_dates:
+                            continue
+                        entry = bundle[city].setdefault(dt, {}).setdefault(mk, {"vars": {}})
+                        entry["wind"] = w
+                        got_by[mk] = True
+        for mk, _alias in wind_jobs:
+            name = ENSEMBLE_MODELS[mk]
+            if got_by[mk]:
+                wind_models.add(mk)
+            else:
+                log.warning(f"    ⚠ {name}: no hourly wind — excluded from the vector wind field")
+            # persist the wind result, including for models loaded from staging
+            if mk in staging and staging[mk].get("data"):
+                staging[mk]["wind"] = bool(got_by[mk])
+                try:
+                    with open(STAGING_CACHE_FILE, "w", encoding="utf-8") as sf:
+                        json.dump(_json_safe(staging), sf)
+                except Exception as se:
+                    log.debug(f"Failed writing staging cache: {se}")
 
     # Drop model/day combinations that produced nothing at all.
     for city in cities:
@@ -841,17 +1013,23 @@ def _cache_is_usable(cached, locs, meta):
     coverage = meta.get("coverage") or {}
     if not coverage:
         return False
-    if set(coverage) != set(meta.get("models") or ENSEMBLE_MODELS):
+    configured = set(meta.get("models") or ENSEMBLE_MODELS)
+    required = configured - OPTIONAL_MODELS
+    missing_required = required - set(coverage)
+    if missing_required:
         log.info(f"  Cache incomplete: missing model(s) "
-                 f"{sorted(set(meta.get('models') or ENSEMBLE_MODELS) - set(coverage))}")
+                 f"{sorted(ENSEMBLE_MODELS.get(m, m) for m in missing_required)}")
         return False
-    # An ensemble-only model that produced no members is a degraded run:
+    # A member model that produced no members is a degraded run:
     # the ensemble statistics would be partial.
-    if any(m in meta.get("det_only", []) for m in ENSEMBLE_ONLY_MODELS):
+    if any(m in meta.get("det_only", []) for m in MEMBER_REQUIRED_MODELS):
         return False
-    # Every city must carry every model on every day that model actually covers,
-    # and the whole domain must carry every model on at least one day.
+    # Every city must carry every REQUIRED model on every day that model covers,
+    # and the whole domain must carry it on at least one day. Optional models
+    # (WeatherNext 2) are never allowed to invalidate an otherwise good cache.
     for mk, dates in coverage.items():
+        if mk in OPTIONAL_MODELS:
+            continue
         for city, days in data.items():
             missing = [d for d in dates if mk not in (days.get(d) or {})]
             if missing:
@@ -861,6 +1039,8 @@ def _cache_is_usable(cached, locs, meta):
         if not days:
             return False
         for mk in coverage:
+            if mk in OPTIONAL_MODELS:
+                continue
             if not any(mk in (days.get(d) or {}) for d in days):
                 log.info(f"  Cache incomplete: {city} has no {mk} at all")
                 return False
@@ -884,9 +1064,16 @@ def load_or_fetch(locs, elevations=None):
     log.info("  🌐 Fetching all models in batched multi-location requests...")
     data, meta = fetch_all_models(locs, elevations=elevations)
 
-    missing = [ENSEMBLE_MODELS[m] for m in ENSEMBLE_ONLY_MODELS if m in meta["det_only"]]
+    missing = [ENSEMBLE_MODELS[m] for m in MEMBER_REQUIRED_MODELS
+               if m in meta["det_only"]]
     if missing:
         note_once("degraded: " + ", ".join(missing) + " returned no ensemble members")
+    absent = [ENSEMBLE_MODELS[m] for m in ENSEMBLE_MODELS
+              if m not in (meta.get("coverage") or {})
+              and m not in meta.get("det_only", [])
+              and m not in OPTIONAL_MODELS]
+    if absent:
+        note_once("degraded: " + ", ".join(absent) + " had no usable data")
     # Cache only a run in which every model covers every declared day at every city.
     complete = _cache_is_usable({"_meta": meta, "data": data}, locs, meta)
     if complete:
@@ -915,6 +1102,10 @@ def _member_array(day_data, city, model, var):
     unavailable. Probability products must be based on real ensemble members only.
     """
     st = (((day_data.get(city) or {}).get(model) or {}).get("vars") or {}).get(var) or {}
+    # WeatherNext 3 is mean-only on Open-Meteo: never treat its single mean as
+    # a member array, even if an older cache happens to carry a members key.
+    if model in MEAN_ONLY_MODELS:
+        return np.asarray([], dtype=float)
     mem = st.get("members")
     if not mem:
         if _stat_ok(st):
@@ -2274,9 +2465,9 @@ def generate_regional_scenario_summary(daily_rows, fdays):
     """
     lines = []
     lines.append("# MUGIL Beyond-Standard Ensemble: Regional Scenarios & Convergence Report")
-    lines.append(f"**Generated:** {RUN_TIMESTAMP} | **Pipeline Version:** v21.0 (Native Multi-Model Ensembles)")
+    lines.append(f"**Generated:** {RUN_TIMESTAMP} | **Pipeline Version:** v21.1 (Native Multi-Model Ensembles)")
     lines.append("")
-    lines.append("> **Note on Methodology:** v21 uses native Open-Meteo ensemble members. Exceedance probabilities are computed per model and then averaged with equal model weight, so a 64-member WeatherNext 2 cannot outvote a 51-member IFS. Models without real member arrays are excluded from probability products. The legacy robust M-estimator is retained only for the consensus/agreement diagnostic.")
+    lines.append("> **Note on Methodology:** v21.1 uses native Open-Meteo ensemble members. Exceedance probabilities are computed per model and then averaged with equal model weight, so a 64-member WeatherNext 2 cannot outvote a 51-member IFS. Models without real member arrays are excluded from probability products. WeatherNext 3 is mean-only on Open-Meteo (mean + percentiles, no individual members), so it contributes to the daily consensus but not to member-based probabilities. WeatherNext 2 is used as an optional bonus member source while Open-Meteo still publishes it; the pipeline is designed to continue on IFS/AIFS/ICON/GEFS members plus WeatherNext 3 means if Google retires it, as it did with GraphCast. Both WeatherNext models are currently sourced through Open-Meteo; direct Google WN3 access is not enabled. Member arrays are fetched only for rain, Tmax and GEFS gusts to stay inside the free-tier hourly quota. The legacy robust M-estimator is retained only for the consensus/agreement diagnostic.")
     lines.append("")
 
     for d_idx, dt_obj in enumerate(fdays):
@@ -2382,7 +2573,7 @@ def generate_regional_scenario_summary(daily_rows, fdays):
         f.write(report_content)
     log.info(f"  📋 Regional Scenario Summary Report written → {summary_path}")
     print("\n" + "="*80)
-    print("MUGIL v21.0 REGIONAL SCENARIO SUMMARY (DAY 1 PREVIEW)")
+    print("MUGIL v21.1 REGIONAL SCENARIO SUMMARY (DAY 1 PREVIEW)")
     print("="*80)
     try:
         d1_target = "## Day 1: " + fdays[0].strftime("%d %b %Y (%a)")
@@ -2590,7 +2781,7 @@ if __name__ == "__main__":
 
         # header must describe the models actually blended, not a fixed table
         set_model_label(used, cache_meta.get("member_counts", {}),
-                        set(cache_meta.get("det_only", ())))
+                        set(cache_meta.get("det_only", ())), MEAN_ONLY_MODELS)
 
     topo_lats  = np.array([t_lat for t_lat, t_lon, t_elev in topo_anchors])
     topo_lons  = np.array([t_lon for t_lat, t_lon, t_elev in topo_anchors])
@@ -2847,14 +3038,17 @@ if __name__ == "__main__":
         log.warning(f"  ✘ Ocean SST map generation failed or bypassed: {e}")
 
     manifest = {
-        "version": "21.0",
+        "version": CACHE_SCHEMA_VERSION,
         "generated": RUN_TIMESTAMP,
         "run_date": RUN_DATE_STR,
         "out_dir": OUT_DIR,
         "cache_file": CACHE_FILE if os.path.exists(CACHE_FILE) else None,
         "staging_cache_file": STAGING_CACHE_FILE if os.path.exists(STAGING_CACHE_FILE) else None,
         "models_configured": list(ENSEMBLE_MODELS.keys()),
-        "models_used": cache_meta.get("models", []),
+        "models_used": sorted((cache_meta.get("coverage") or {}).keys()),
+        "mean_only_models": sorted(MEAN_ONLY_MODELS),
+        "wn3_source": WN3_SOURCE,
+        "wn2_source": WN2_SOURCE,
         "member_counts": cache_meta.get("member_counts", {}),
         "det_only": cache_meta.get("det_only", []),
         "wind_models": cache_meta.get("wind_models", []),
