@@ -6,7 +6,9 @@ MUGIL Ensemble is an open-source Python pipeline that turns multi-model weather 
 
 > ⚠️ **Friendly note:** MUGIL is an experimental research project. It’s great for learning, exploration, and planning conversations — but please don’t use it for operational aviation, marine, emergency, or life-safety decisions.
 
-![MUGIL Ensemble sample forecast collage](assets/sample_collage.png)
+<img src="assets/sample_collage.png" alt="MUGIL Ensemble v21.1 sample forecast collage from the 2026-12-14 run" width="100%">
+
+*Sample v21.1 products from the 2026-12-14 run: peak temperature, 24h rainfall, MCS/squall risk, heat index, rain probability, model convergence, anchor ensemble plumes, ECMWF MSLP/LPA, and Pacific ENSO/SST.*
 
 ## Why MUGIL is fun
 

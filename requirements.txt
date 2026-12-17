@@ -1,4 +1,5 @@
-# MUGIL Ensemble Python Dependencies
+# MUGIL v21.1 Python Dependencies
+# ========================================================
 # Core numerical and scientific computing
 numpy>=1.26.0
 pandas>=2.2.0
